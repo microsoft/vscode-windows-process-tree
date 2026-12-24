@@ -174,10 +174,8 @@ struct OwnerOnlyDacls {
   return dacls;
 }
 
-// The process token's user SID and wellknown SYSTEM/Administrators SIDs are
-// immutable for the lifetime of the process, and SetSecurityInfo /
-// SetNamedSecurityInfoW treat the input PACL as read only. Caching avoids
-// repeating token/SID/ACL setup on every call and has trivial destruction.
+// The process user and well-known SIDs are constant for the process lifetime.
+// SetSecurityInfo treats its input ACL as read-only, so callers can share it.
 [[nodiscard]] OwnerOnlyDacls& GetCachedOwnerOnlyDacls() noexcept {
   static OwnerOnlyDacls cached = CreateOwnerOnlyDacls();
   return cached;
@@ -217,7 +215,7 @@ struct OwnerOnlyDacls {
          info.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT;
 }
 
-[[nodiscard]] AclWorkResult ApplyOwnerOnlyAcl(std::wstring& path) noexcept {
+[[nodiscard]] AclWorkResult ApplyOwnerOnlyAcl(const std::wstring& path) noexcept {
   // Open without following reparse points so we can reject symlinks and
   // junctions while still allowing non-link reparse points such as cloud
   // placeholders. READ_CONTROL is required alongside WRITE_DAC when
@@ -256,25 +254,13 @@ struct OwnerOnlyDacls {
       DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
   const bool is_directory =
       (tag_info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-  if (!is_directory) {
-    // Apply directly to the already validated file handle to avoid TOCTOU.
-    const DWORD result = SetSecurityInfo(
-        handle.get(), SE_FILE_OBJECT, kSecurityInfo, nullptr, nullptr,
-        dacls.file_dacl(), nullptr);
-    if (result != ERROR_SUCCESS) {
-      return {.api = "SetSecurityInfo", .error_code = result};
-    }
-    return {};
-  }
-
-  // Directories require SetNamedSecurityInfoW so Windows propagates inheritable
-  // ACEs to existing children.
-  handle.reset();
-  const DWORD result = SetNamedSecurityInfoW(
-      path.data(), SE_FILE_OBJECT, kSecurityInfo, nullptr, nullptr,
-      dacls.dir_dacl(), nullptr);
+  // Keep the validated handle; SetSecurityInfo also propagates inheritable
+  // directory grants to existing children.
+  const DWORD result = SetSecurityInfo(
+      handle.get(), SE_FILE_OBJECT, kSecurityInfo, nullptr, nullptr,
+      is_directory ? dacls.dir_dacl() : dacls.file_dacl(), nullptr);
   if (result != ERROR_SUCCESS) {
-    return {.api = "SetNamedSecurityInfoW", .error_code = result};
+    return {.api = "SetSecurityInfo", .error_code = result};
   }
   return {};
 }
@@ -284,9 +270,12 @@ void CALLBACK RunSetOwnerOnlyAcl(PTP_CALLBACK_INSTANCE /*instance*/,
   std::unique_ptr<AclWorkItem> item(static_cast<AclWorkItem*>(raw_item));
   auto result = std::make_unique<AclWorkResult>(ApplyOwnerOnlyAcl(item->path));
 
-  // If the Node environment is closing, NonBlockingCall returns napi_closing
-  // and unique_ptr frees result cleanly on this thread.
-  if (item->tsfn.NonBlockingCall(result.get()) == napi_ok) {
+  const napi_status status = item->tsfn.NonBlockingCall(result.get());
+  if (status == napi_closing) {
+    // Node no longer permits any use of the function, including Release().
+    return;
+  }
+  if (status == napi_ok) {
     result.release();
   }
   item->tsfn.Release();

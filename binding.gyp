@@ -17,6 +17,8 @@
           ],
           "defines": [
             "NAPI_VERSION=9",
+            # A queued ACL completion cannot settle its promise in a terminating worker.
+            "NODE_API_SWALLOW_UNTHROWABLE_EXCEPTIONS",
             "WIN32_LEAN_AND_MEAN",
             "NOMINMAX"
           ],

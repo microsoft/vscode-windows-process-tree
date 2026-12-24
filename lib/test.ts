@@ -5,6 +5,7 @@
 
 import * as assert from 'assert';
 import * as child_process from 'child_process';
+import { once } from 'events';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -62,6 +63,14 @@ if (isWindows) {
     it('should reject invalid paths through the public API', async () => {
       await assert.rejects(setOwnerOnlyAcl(''), TypeError);
       await assert.rejects(setOwnerOnlyAcl(path.join(directory, 'missing')), /CreateFileW failed: 2/);
+    });
+
+    it('should survive worker shutdown with pending ACL callbacks', async () => {
+      const worker = new Worker(path.join(__dirname, 'testWorker.js'), {
+        workerData: { aclPath: path.join(directory, 'missing') }
+      });
+      assert.deepStrictEqual(await once(worker, 'exit'), [0]);
+      await setOwnerOnlyAcl(directory);
     });
 
     it('should reject directory junctions without modifying the target', async () => {
