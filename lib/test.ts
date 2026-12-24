@@ -8,7 +8,7 @@ import * as child_process from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { getProcessTree, getProcessList, getProcessCpuUsage, getCurrentProcessUserSid, setOwnerOnlyAcl, ProcessDataFlag, buildProcessTree, filterProcessList } from './index';
+import { getProcessTree, getProcessList, getProcessCpuUsage, setOwnerOnlyAcl, ProcessDataFlag, buildProcessTree, filterProcessList } from './index';
 import { Worker, isMainThread } from 'worker_threads';
 import { IProcessCpuInfo, IProcessInfo, IProcessTreeNode } from '@vscode/windows-process-tree';
 import * as promises from './promises';
@@ -29,41 +29,6 @@ function pollUntil(makePromise: () => Promise<boolean>, cb: () => void, interval
 if (isWindows) {
   const native = require('../build/Release/windows_process_tree.node');
 
-  describe('getCurrentProcessUserSid', () => {
-    it('should return the current user SID via the native and public APIs', () => {
-      const sid = getCurrentProcessUserSid();
-      assert.match(sid, /^S-1-\d+(?:-\d+)+$/);
-      assert.strictEqual(sid, native.getCurrentProcessUserSid());
-    });
-
-    it('should return the same SID on repeated calls', () => {
-      const sid = getCurrentProcessUserSid();
-      for (let i = 0; i < 1000; i++) {
-        assert.strictEqual(getCurrentProcessUserSid(), sid);
-      }
-    });
-
-    it('should return the process user SID from a worker thread', async () => {
-      const sid = await new Promise<string>((resolve, reject) => {
-        let workerSid: string;
-        const worker = new Worker(`
-          const { parentPort, workerData } = require('worker_threads');
-          parentPort.postMessage(require(workerData).getCurrentProcessUserSid());
-        `, { eval: true, workerData: require.resolve('./index') });
-        worker.once('message', (message: string) => { workerSid = message; });
-        worker.once('error', reject);
-        worker.once('exit', code => {
-          if (code !== 0) {
-            reject(new Error(`Worker exited with code ${code}`));
-          } else {
-            resolve(workerSid);
-          }
-        });
-      });
-      assert.strictEqual(sid, getCurrentProcessUserSid());
-    });
-  });
-
   describe('setOwnerOnlyAcl', () => {
     let directory: string;
 
@@ -75,19 +40,16 @@ if (isWindows) {
       fs.rmSync(directory, { recursive: true, force: true });
     });
 
-    function powershell(script: string): string {
-      const powershellDirectory = path.join(process.env.SystemRoot!, 'System32', 'WindowsPowerShell', 'v1.0');
-      const env: NodeJS.ProcessEnv = { ...process.env, ACL_TEST_PATH: directory };
-      for (const key of Object.keys(env)) {
-        if (key.toLowerCase() === 'psmodulepath') {
-          delete env[key];
-        }
-      }
-      env.PSModulePath = path.join(powershellDirectory, 'Modules');
+    function powershell(target: string, script: string): string {
       return child_process.execFileSync(
-        path.join(powershellDirectory, 'powershell.exe'),
-        ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference = 'Stop'; ${script}`],
-        { encoding: 'utf8', env }
+        path.join(process.env.SystemRoot!, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+        ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `
+          $ErrorActionPreference = 'Stop'
+          $env:PSModulePath = "$PSHOME\\Modules"
+          $target = $env:ACL_TEST_PATH
+          ${script}
+        `],
+        { encoding: 'utf8', env: { ...process.env, ACL_TEST_PATH: target } }
       ).trim();
     }
 
@@ -106,13 +68,13 @@ if (isWindows) {
       const target = path.join(directory, 'owner-only \u4e16\u754c');
       fs.mkdirSync(target);
       fs.writeFileSync(path.join(target, 'existing.txt'), '');
-      const owner = powershell(`
-        $parentAcl = Get-Acl -LiteralPath $env:ACL_TEST_PATH
+      const { owner, userSid } = JSON.parse(powershell(target, `
+        $parent = Split-Path -LiteralPath $target
+        $parentAcl = Get-Acl -LiteralPath $parent
         $parentAcl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
           [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0'),
           'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
-        Set-Acl -LiteralPath $env:ACL_TEST_PATH -AclObject $parentAcl
-        $target = (Get-ChildItem -LiteralPath $env:ACL_TEST_PATH -Directory).FullName
+        Set-Acl -LiteralPath $parent -AclObject $parentAcl
         $acl = Get-Acl -LiteralPath $target
         $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
           [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-546'),
@@ -125,8 +87,11 @@ if (isWindows) {
           [void]$existingAcl.RemoveAccessRuleSpecific($_)
         }
         Set-Acl -LiteralPath $existing -AclObject $existingAcl
-        $acl.Owner
-      `);
+        @{
+          owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+          userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        } | ConvertTo-Json -Compress
+      `));
 
       await setOwnerOnlyAcl(target);
       await setOwnerOnlyAcl(target);
@@ -134,18 +99,17 @@ if (isWindows) {
       fs.mkdirSync(path.join(target, 'child'));
       fs.writeFileSync(path.join(target, 'child', 'nested.txt'), '');
 
-      const actual = JSON.parse(powershell(`
-        $target = (Get-ChildItem -LiteralPath $env:ACL_TEST_PATH -Directory).FullName
+      const actual = JSON.parse(powershell(target, `
         $paths = @($target, (Join-Path $target 'existing.txt'), (Join-Path $target 'new.txt'),
           (Join-Path $target 'child'), (Join-Path $target 'child\\nested.txt'))
         @($paths | ForEach-Object {
           $acl = Get-Acl -LiteralPath $_
           @{
-            owner = $acl.Owner
+            owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
             protected = $acl.AreAccessRulesProtected
-            access = @($acl.Access | ForEach-Object {
+            access = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object {
               @{
-                sid = $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+                sid = $_.IdentityReference.Value
                 rights = [int]$_.FileSystemRights
                 type = [int]$_.AccessControlType
                 inheritance = [int]$_.InheritanceFlags
@@ -156,7 +120,7 @@ if (isWindows) {
           }
         }) | ConvertTo-Json -Depth 5 -Compress
       `));
-      const sids = [...new Set([getCurrentProcessUserSid(), 'S-1-5-18', 'S-1-5-32-544'])].sort();
+      const sids = [...new Set([userSid, 'S-1-5-18', 'S-1-5-32-544'])].sort();
       const expected = (isDirectory: boolean, inherited: boolean) => ({
         owner,
         protected: !inherited,
@@ -608,12 +572,6 @@ if (isWindows) {
   describe('setOwnerOnlyAcl', () => {
     it('should reject platforms other than Windows', async () => {
       await assert.rejects(setOwnerOnlyAcl('directory'), /only implemented on Windows/);
-    });
-  });
-
-  describe('getCurrentProcessUserSid', () => {
-    it('should reject platforms other than Windows', () => {
-      assert.throws(() => getCurrentProcessUserSid(), /only implemented on Windows/);
     });
   });
 

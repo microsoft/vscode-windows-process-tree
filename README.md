@@ -31,21 +31,6 @@ if (process.platform === 'win32') {
 
 For the full API look at the [typings file](./typings/windows-process-tree.d.ts).
 
-### Current user SID
-
-`getCurrentProcessUserSid()` synchronously returns the SID of the current
-process's user (for example, `S-1-5-21-...`) using Windows token APIs, without
-launching `whoami.exe` or another process. It throws if the lookup fails or the
-platform is not Windows.
-
-```ts
-import { getCurrentProcessUserSid } from '@vscode/windows-process-tree';
-
-if (process.platform === 'win32') {
-  const sid = getCurrentProcessUserSid();
-}
-```
-
 ### Owner-only ACLs
 
 `await setOwnerOnlyAcl(path)` replaces an existing file or directory's DACL using

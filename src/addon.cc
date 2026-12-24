@@ -11,48 +11,34 @@
 #include "cpu_worker.h"
 #include "process_worker.h"
 
-std::wstring CurrentProcessUserSid(Napi::Env env) {
-  HANDLE rawToken = nullptr;
-  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &rawToken)) {
-    throw Napi::Error::New(env, "OpenProcessToken failed: " + std::to_string(GetLastError()));
-  }
-  std::unique_ptr<void, decltype(&CloseHandle)> token(rawToken, &CloseHandle);
-
-  struct {
-    TOKEN_USER user;
-    BYTE sid[SECURITY_MAX_SID_SIZE];
-  } tokenUser = {};
-  DWORD returnedLength = 0;
-  if (!GetTokenInformation(token.get(), TokenUser, &tokenUser, sizeof(tokenUser), &returnedLength)) {
-    throw Napi::Error::New(env, "GetTokenInformation failed: " + std::to_string(GetLastError()));
-  }
-
-  LPWSTR rawSid = nullptr;
-  if (!ConvertSidToStringSidW(tokenUser.user.User.Sid, &rawSid)) {
-    throw Napi::Error::New(env, "ConvertSidToStringSidW failed: " + std::to_string(GetLastError()));
-  }
-  std::unique_ptr<void, decltype(&LocalFree)> sid(rawSid, &LocalFree);
-  return std::wstring(rawSid);
-}
-
-Napi::Value GetCurrentProcessUserSid(const Napi::CallbackInfo& args) {
-  const auto sid = CurrentProcessUserSid(args.Env());
-  return Napi::String::New(args.Env(), reinterpret_cast<const char16_t*>(sid.c_str()));
-}
-
 class SetOwnerOnlyAclWorker : public Napi::AsyncWorker {
  public:
   SetOwnerOnlyAclWorker(Napi::Env env, std::wstring path)
       : Napi::AsyncWorker(env),
         deferred_(Napi::Promise::Deferred::New(env)),
-        path_(std::move(path)),
-        sddl_(L"D:P(A;OICI;FA;;;" + CurrentProcessUserSid(env) + L")(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)") {}
+        path_(std::move(path)) {}
 
   Napi::Promise Promise() { return deferred_.Promise(); }
 
   void Execute() override {
+    SE_TOKEN_USER tokenUser = {};
+    DWORD returnedLength = 0;
+    if (!GetTokenInformation(GetCurrentProcessToken(), TokenUser, &tokenUser, sizeof(tokenUser), &returnedLength)) {
+      SetError("GetTokenInformation failed: " + std::to_string(GetLastError()));
+      return;
+    }
+
+    LPWSTR rawSid = nullptr;
+    if (!ConvertSidToStringSidW(tokenUser.User.Sid, &rawSid)) {
+      SetError("ConvertSidToStringSidW failed: " + std::to_string(GetLastError()));
+      return;
+    }
+    std::unique_ptr<wchar_t, decltype(&LocalFree)> sid(rawSid, &LocalFree);
+
+    // Protected DACL with inheritable full control for the process user, SYSTEM and Administrators.
+    const auto sddl = std::wstring(L"D:P(A;OICI;FA;;;") + sid.get() + L")(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
     PSECURITY_DESCRIPTOR rawDescriptor = nullptr;
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl_.c_str(), SDDL_REVISION_1, &rawDescriptor, nullptr)) {
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &rawDescriptor, nullptr)) {
       SetError("ConvertStringSecurityDescriptorToSecurityDescriptorW failed: " + std::to_string(GetLastError()));
       return;
     }
@@ -85,7 +71,6 @@ class SetOwnerOnlyAclWorker : public Napi::AsyncWorker {
  private:
   Napi::Promise::Deferred deferred_;
   std::wstring path_;
-  std::wstring sddl_;
 };
 
 Napi::Value SetOwnerOnlyAcl(const Napi::CallbackInfo& args) {
@@ -147,7 +132,6 @@ void GetProcessCpuUsage(const Napi::CallbackInfo& args) {
 }
 
 Napi::Object Init(Napi::Env env, Napi::Object exports) {
-  exports.Set("getCurrentProcessUserSid", Napi::Function::New(env, GetCurrentProcessUserSid));
   exports.Set("setOwnerOnlyAcl", Napi::Function::New(env, SetOwnerOnlyAcl));
   exports.Set("getProcessList", Napi::Function::New(env, GetProcessList));
   exports.Set("getProcessCpuUsage", Napi::Function::New(env, GetProcessCpuUsage));
