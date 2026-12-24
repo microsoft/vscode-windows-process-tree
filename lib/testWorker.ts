@@ -1,8 +1,16 @@
 import * as assert from 'assert';
-import { isMainThread, parentPort } from 'worker_threads';
-import { getProcessList } from './index';
+import { isMainThread, parentPort, workerData } from 'worker_threads';
+import { getProcessList, setOwnerOnlyAcl } from './index';
 
 if (!isMainThread) {
+  if (workerData?.aclPath) {
+    // Exit before the event loop can deliver the queued rejections.
+    for (let i = 0; i < 64; i++) {
+      void setOwnerOnlyAcl(workerData.aclPath);
+    }
+    process.exit(0);
+  }
+
   new Promise(resolve => {
     getProcessList(process.pid, (list) => {
       assert.notStrictEqual(list, undefined);

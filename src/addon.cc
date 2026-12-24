@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 #include <napi.h>
+#include "acl.h"
 #include "cpu_worker.h"
 #include "process_worker.h"
 
@@ -51,6 +52,7 @@ void GetProcessCpuUsage(const Napi::CallbackInfo& args) {
 }
 
 Napi::Object Init(Napi::Env env, Napi::Object exports) {
+  exports.Set("setOwnerOnlyAcl", Napi::Function::New(env, SetOwnerOnlyAcl));
   exports.Set("getProcessList", Napi::Function::New(env, GetProcessList));
   exports.Set("getProcessCpuUsage", Napi::Function::New(env, GetProcessCpuUsage));
   return exports;

@@ -33,15 +33,15 @@ extends:
         testPlatforms:
           - name: Windows
             nodeVersions:
-              - 22.x
+              - 24.x
 
           - name: macOS
             nodeVersions:
-              - 22.x
+              - 24.x
 
           - name: Linux
             nodeVersions:
-              - 22.x
+              - 24.x
 
         testSteps:
           - script: npm ci

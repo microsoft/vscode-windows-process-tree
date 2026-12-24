@@ -4,6 +4,12 @@
  *--------------------------------------------------------------------------------------------*/
 
 declare module '@vscode/windows-process-tree' {
+  /**
+   * Replaces a file or directory's DACL with inheritable full-control grants for the
+   * current process user, SYSTEM and Administrators, with parent inheritance disabled.
+   */
+  export function setOwnerOnlyAcl(path: string): Promise<void>;
+
   export enum ProcessDataFlag {
     None = 0,
     Memory = 1,

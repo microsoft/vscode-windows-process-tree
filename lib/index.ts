@@ -16,6 +16,17 @@ export enum ProcessDataFlag {
 
 type RequestCallback = (processList: IProcessInfo[]) => void;
 
+/**
+ * Replaces a file or directory's DACL with inheritable full-control grants for the
+ * current process user, SYSTEM and Administrators, with parent inheritance disabled.
+ */
+export async function setOwnerOnlyAcl(path: string): Promise<void> {
+  if (process.platform !== 'win32') {
+    throw new Error('setOwnerOnlyAcl is only implemented on Windows');
+  }
+  await native.setOwnerOnlyAcl(path);
+}
+
 // requestInProgress is used for any function that uses CreateToolhelp32Snapshot, as multiple calls
 // to this cannot be done at the same time.
 let requestInProgress = false;
