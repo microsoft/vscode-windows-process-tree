@@ -7,7 +7,7 @@ import { promisify } from 'util';
 
 import * as wpc from './index';
 
-export { ProcessDataFlag } from './index';
+export { ProcessDataFlag, setOwnerOnlyAcl } from './index';
 
 export const getProcessTree = promisify(wpc.getProcessTree);
 export const getProcessList = promisify(wpc.getProcessList);

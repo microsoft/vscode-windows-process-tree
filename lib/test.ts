@@ -61,7 +61,33 @@ if (isWindows) {
 
     it('should reject invalid paths through the public API', async () => {
       await assert.rejects(setOwnerOnlyAcl(''), TypeError);
-      await assert.rejects(setOwnerOnlyAcl(path.join(directory, 'missing')), /SetNamedSecurityInfoW failed: 2/);
+      await assert.rejects(setOwnerOnlyAcl(path.join(directory, 'missing')), /CreateFileW failed: 2/);
+    });
+
+    it('should reject directory junctions without modifying the target', async () => {
+      const target = path.join(directory, 'target');
+      const junction = path.join(directory, 'junction');
+      fs.mkdirSync(target);
+      powershell(target, `
+        $acl = Get-Acl -LiteralPath $target
+        $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+          [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0'),
+          'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+        Set-Acl -LiteralPath $target -AclObject $acl
+      `);
+      fs.symlinkSync(target, junction, 'junction');
+
+      await assert.rejects(setOwnerOnlyAcl(junction), /symbolic links or junctions/);
+
+      const targetState = JSON.parse(powershell(target, `
+        $acl = Get-Acl -LiteralPath $target
+        @{
+          protected = $acl.AreAccessRulesProtected
+          hasEveryone = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) |
+            Where-Object { $_.IdentityReference.Value -eq 'S-1-1-0' }).Count -gt 0
+        } | ConvertTo-Json -Compress
+      `));
+      assert.deepStrictEqual(targetState, { protected: false, hasEveryone: true });
     });
 
     it('should replace grants, protect inheritance and preserve ownership for Unicode paths', async () => {
@@ -136,8 +162,47 @@ if (isWindows) {
     it('should apply ACLs to files and support concurrent calls', async () => {
       const files = Array.from({ length: 5 }, (_, i) => path.join(directory, `${i}.txt`));
       files.forEach(file => fs.writeFileSync(file, 'test'));
-      await Promise.all(files.map(file => setOwnerOnlyAcl(file)));
+      const { userSid } = JSON.parse(powershell(directory, `
+        $acl = Get-Acl -LiteralPath $target
+        $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+          [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0'),
+          'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+        Set-Acl -LiteralPath $target -AclObject $acl
+        @{
+          userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        } | ConvertTo-Json -Compress
+      `));
+
+      await Promise.all(files.map((file, i) => i === 0 ? promises.setOwnerOnlyAcl(file) : setOwnerOnlyAcl(file)));
       assert.deepStrictEqual(files.map(file => fs.readFileSync(file, 'utf8')), files.map(() => 'test'));
+
+      const actual = JSON.parse(powershell(directory, `
+        $files = 0..4 | ForEach-Object { Join-Path $target "$_.txt" }
+        @($files | ForEach-Object {
+          $acl = Get-Acl -LiteralPath $_
+          @{
+            protected = $acl.AreAccessRulesProtected
+            access = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object {
+              @{
+                sid = $_.IdentityReference.Value
+                rights = [int]$_.FileSystemRights
+                type = [int]$_.AccessControlType
+                inheritance = [int]$_.InheritanceFlags
+                propagation = [int]$_.PropagationFlags
+                inherited = $_.IsInherited
+              }
+            } | Sort-Object { $_.sid })
+          }
+        }) | ConvertTo-Json -Depth 5 -Compress
+      `));
+      const sids = [...new Set([userSid, 'S-1-5-18', 'S-1-5-32-544'])].sort();
+      const expectedFile = {
+        protected: true,
+        access: sids.map(sid => ({
+          sid, rights: 2032127, type: 0, inheritance: 0, propagation: 0, inherited: false
+        }))
+      };
+      assert.deepStrictEqual(actual, files.map(() => expectedFile));
     });
   });
 

@@ -16,6 +16,7 @@ declare module '@vscode/windows-process-tree/promises' {
     IProcessInfo,
     IProcessTreeNode,
     ProcessDataFlag,
+    setOwnerOnlyAcl,
   } from '@vscode/windows-process-tree';
 
   /**

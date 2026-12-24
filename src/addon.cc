@@ -4,89 +4,9 @@
  *--------------------------------------------------------------------------------------------*/
 
 #include <napi.h>
-#include <windows.h>
-#include <aclapi.h>
-#include <sddl.h>
-#include <memory>
+#include "acl.h"
 #include "cpu_worker.h"
 #include "process_worker.h"
-
-class SetOwnerOnlyAclWorker : public Napi::AsyncWorker {
- public:
-  SetOwnerOnlyAclWorker(Napi::Env env, std::wstring path)
-      : Napi::AsyncWorker(env),
-        deferred_(Napi::Promise::Deferred::New(env)),
-        path_(std::move(path)) {}
-
-  Napi::Promise Promise() { return deferred_.Promise(); }
-
-  void Execute() override {
-    SE_TOKEN_USER tokenUser = {};
-    DWORD returnedLength = 0;
-    if (!GetTokenInformation(GetCurrentProcessToken(), TokenUser, &tokenUser, sizeof(tokenUser), &returnedLength)) {
-      SetError("GetTokenInformation failed: " + std::to_string(GetLastError()));
-      return;
-    }
-
-    LPWSTR rawSid = nullptr;
-    if (!ConvertSidToStringSidW(tokenUser.User.Sid, &rawSid)) {
-      SetError("ConvertSidToStringSidW failed: " + std::to_string(GetLastError()));
-      return;
-    }
-    std::unique_ptr<wchar_t, decltype(&LocalFree)> sid(rawSid, &LocalFree);
-
-    // Protected DACL with inheritable full control for the process user, SYSTEM and Administrators.
-    const auto sddl = std::wstring(L"D:P(A;OICI;FA;;;") + sid.get() + L")(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
-    PSECURITY_DESCRIPTOR rawDescriptor = nullptr;
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &rawDescriptor, nullptr)) {
-      SetError("ConvertStringSecurityDescriptorToSecurityDescriptorW failed: " + std::to_string(GetLastError()));
-      return;
-    }
-    std::unique_ptr<void, decltype(&LocalFree)> descriptor(rawDescriptor, &LocalFree);
-
-    PACL dacl = nullptr;
-    BOOL present = FALSE;
-    BOOL defaulted = FALSE;
-    if (!GetSecurityDescriptorDacl(descriptor.get(), &present, &dacl, &defaulted)) {
-      SetError("GetSecurityDescriptorDacl failed: " + std::to_string(GetLastError()));
-      return;
-    }
-    if (!present || !dacl) {
-      SetError("Owner-only security descriptor has no DACL.");
-      return;
-    }
-
-    const DWORD result = SetNamedSecurityInfoW(
-        &path_[0], SE_FILE_OBJECT,
-        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-        nullptr, nullptr, dacl, nullptr);
-    if (result != ERROR_SUCCESS) {
-      SetError("SetNamedSecurityInfoW failed: " + std::to_string(result));
-    }
-  }
-
-  void OnOK() override { deferred_.Resolve(Env().Undefined()); }
-  void OnError(const Napi::Error& error) override { deferred_.Reject(error.Value()); }
-
- private:
-  Napi::Promise::Deferred deferred_;
-  std::wstring path_;
-};
-
-Napi::Value SetOwnerOnlyAcl(const Napi::CallbackInfo& args) {
-  const auto env = args.Env();
-  if (args.Length() != 1 || !args[0].IsString()) {
-    throw Napi::TypeError::New(env, "SetOwnerOnlyAcl expects a path string.");
-  }
-  const auto path = args[0].As<Napi::String>().Utf16Value();
-  if (path.empty() || path.find(u'\0') != std::u16string::npos) {
-    throw Napi::TypeError::New(env, "SetOwnerOnlyAcl expects a non-empty path without null characters.");
-  }
-  auto* worker = new SetOwnerOnlyAclWorker(env, std::wstring(path.begin(), path.end()));
-  const auto promise = worker->Promise();
-  worker->Queue();
-  return promise;
-}
 
 void GetProcessList(const Napi::CallbackInfo& args) {
   Napi::Env env(args.Env());
