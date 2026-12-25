@@ -44,6 +44,7 @@ struct AclPromiseContext {
       : deferred(std::move(deferred)) {}
 
   Napi::Promise::Deferred deferred;
+  PTP_WORK work = nullptr;
 };
 
 void OnAclWorkComplete(Napi::Env env,
@@ -266,7 +267,8 @@ struct OwnerOnlyDacls {
 }
 
 void CALLBACK RunSetOwnerOnlyAcl(PTP_CALLBACK_INSTANCE /*instance*/,
-                                 PVOID raw_item) {
+                                 PVOID raw_item,
+                                 PTP_WORK /*work*/) {
   std::unique_ptr<AclWorkItem> item(static_cast<AclWorkItem*>(raw_item));
   auto result = std::make_unique<AclWorkResult>(ApplyOwnerOnlyAcl(item->path));
 
@@ -311,22 +313,29 @@ Napi::Value SetOwnerOnlyAcl(const Napi::CallbackInfo& args) {
       /*initialThreadCount=*/1,
       promise_ctx_raw,
       [](Napi::Env /*env*/, void* /*data*/, AclPromiseContext* ctx) {
+        // Worker shutdown can finalize the TSFN before its producer returns.
+        // Let the callback finish using it before Node destroys it.
+        if (ctx->work != nullptr) {
+          WaitForThreadpoolWorkCallbacks(ctx->work, FALSE);
+          CloseThreadpoolWork(ctx->work);
+        }
         delete ctx;
       });
   promise_ctx.release();
   work_item->tsfn = tsfn;
 
-  if (!TrySubmitThreadpoolCallback(
-          RunSetOwnerOnlyAcl, work_item.get(), nullptr)) {
+  promise_ctx_raw->work =
+      CreateThreadpoolWork(RunSetOwnerOnlyAcl, work_item.get(), nullptr);
+  if (promise_ctx_raw->work == nullptr) {
     const DWORD error = GetLastError();
     promise_ctx_raw->deferred.Reject(
-        Napi::Error::New(
-            env, std::format("TrySubmitThreadpoolCallback failed: {}", error))
+        Napi::Error::New(env, std::format("CreateThreadpoolWork failed: {}", error))
             .Value());
     tsfn.Abort();
     return promise;
   }
 
   work_item.release();
+  SubmitThreadpoolWork(promise_ctx_raw->work);
   return promise;
 }
